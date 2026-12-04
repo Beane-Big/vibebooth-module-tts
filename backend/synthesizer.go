@@ -1,0 +1,328 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const maxTextRunes = 500
+
+type Voice struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Lang  string `json:"lang"`
+	Zh    bool   `json:"zh"`
+}
+
+// voices 与 engine/voices.py 保持一致。
+var voiceList = []Voice{
+	{ID: "af_heart", Label: "美式女声", Lang: "en-US", Zh: false},
+	{ID: "bf_emma", Label: "英式女声", Lang: "en-GB", Zh: false},
+	{ID: "zf_001", Label: "中文女声", Lang: "zh-CN", Zh: true},
+}
+
+var voiceByID = func() map[string]Voice {
+	m := make(map[string]Voice, len(voiceList))
+	for _, v := range voiceList {
+		m[v.ID] = v
+	}
+	return m
+}()
+
+var (
+	errInvalidInput = errors.New("参数无效")
+	errEngineDown   = errors.New("语音引擎不可用")
+	errSynthFailed  = errors.New("语音合成失败")
+)
+
+type ttsCall struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+type VoiceCacheStat struct {
+	Voice string `json:"voice"`
+	Label string `json:"label"`
+	Files int    `json:"files"`
+	Bytes int64  `json:"bytes"`
+}
+
+type CacheStats struct {
+	Files  int              `json:"files"`
+	Bytes  int64            `json:"bytes"`
+	Voices []VoiceCacheStat `json:"voices"`
+}
+
+type Synthesizer struct {
+	url    string
+	dir    string
+	client *http.Client
+
+	mu              sync.Mutex
+	busy            bool
+	activeWaiters   []chan struct{}
+	prefetchWaiters []chan struct{}
+	inflight        map[string]*ttsCall
+}
+
+func NewSynthesizer(engineURL, dir string) *Synthesizer {
+	return &Synthesizer{
+		url:      strings.TrimRight(engineURL, "/"),
+		dir:      dir,
+		client:   &http.Client{Timeout: 60 * time.Second},
+		inflight: map[string]*ttsCall{},
+	}
+}
+
+func (s *Synthesizer) Voices() []Voice {
+	out := make([]Voice, len(voiceList))
+	copy(out, voiceList)
+	return out
+}
+
+func (s *Synthesizer) EngineHealthy(ctx context.Context) bool {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.url+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func (s *Synthesizer) cachePath(voice Voice, text string) string {
+	cacheText := text
+	// 沿用 vocab 已验证的缓存键版本：中文（v4）与孤立英文单词（v7）隔离旧缓存。
+	if voice.Zh {
+		cacheText = "tts-v4\n" + text
+	} else if !strings.ContainsAny(text, " \t\r\n") {
+		cacheText = "tts-v7\n" + text
+	}
+	sum := sha256.Sum256([]byte(cacheText))
+	name := hex.EncodeToString(sum[:])
+	return filepath.Join(s.dir, voice.ID, name[:2], name+".mp3")
+}
+
+func (s *Synthesizer) acquire(ctx context.Context, prefetch bool) error {
+	s.mu.Lock()
+	if !s.busy {
+		s.busy = true
+		s.mu.Unlock()
+		return nil
+	}
+	ch := make(chan struct{})
+	if prefetch {
+		s.prefetchWaiters = append(s.prefetchWaiters, ch)
+	} else {
+		s.activeWaiters = append(s.activeWaiters, ch)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		removed := false
+		if prefetch {
+			s.prefetchWaiters, removed = removeWaiter(s.prefetchWaiters, ch)
+		} else {
+			s.activeWaiters, removed = removeWaiter(s.activeWaiters, ch)
+		}
+		s.mu.Unlock()
+		if !removed {
+			select {
+			case <-ch:
+				s.release()
+			default:
+			}
+		}
+		return ctx.Err()
+	}
+}
+
+func removeWaiter(list []chan struct{}, target chan struct{}) ([]chan struct{}, bool) {
+	for i, ch := range list {
+		if ch == target {
+			return append(list[:i], list[i+1:]...), true
+		}
+	}
+	return list, false
+}
+
+func (s *Synthesizer) release() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.activeWaiters) > 0 {
+		next := s.activeWaiters[0]
+		s.activeWaiters = s.activeWaiters[1:]
+		close(next)
+		return
+	}
+	if len(s.prefetchWaiters) > 0 {
+		next := s.prefetchWaiters[0]
+		s.prefetchWaiters = s.prefetchWaiters[1:]
+		close(next)
+		return
+	}
+	s.busy = false
+}
+
+func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, prefetch bool) ([]byte, error) {
+	v, ok := voiceByID[voiceID]
+	text = strings.TrimSpace(text)
+	if !ok || text == "" || utf8.RuneCountInString(text) > maxTextRunes {
+		return nil, errInvalidInput
+	}
+	path := s.cachePath(v, text)
+	if b, err := os.ReadFile(path); err == nil {
+		return b, nil
+	}
+
+	s.mu.Lock()
+	if call, exists := s.inflight[path]; exists {
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.data, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &ttsCall{done: make(chan struct{})}
+	s.inflight[path] = call
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.inflight, path)
+		s.mu.Unlock()
+		close(call.done)
+	}()
+
+	if err := s.acquire(ctx, prefetch); err != nil {
+		call.err = err
+		return nil, err
+	}
+	defer s.release()
+
+	if b, err := os.ReadFile(path); err == nil {
+		call.data = b
+		return b, nil
+	}
+
+	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"text": text, "voice": v.ID})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, s.url+"/speak", bytes.NewReader(body))
+	if err != nil {
+		call.err = err
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		call.err = fmt.Errorf("%w: %v", errEngineDown, err)
+		return nil, call.err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil || resp.StatusCode != http.StatusOK || len(data) == 0 {
+		call.err = fmt.Errorf("%w: %s %v", errSynthFailed, resp.Status, err)
+		return nil, call.err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		call.err = err
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "*.tmp")
+	if err != nil {
+		call.err = err
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		call.err = err
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		call.err = err
+		return nil, err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		call.err = err
+		return nil, err
+	}
+	call.data = data
+	return data, nil
+}
+
+func (s *Synthesizer) Stats() (CacheStats, error) {
+	stats := CacheStats{Voices: make([]VoiceCacheStat, 0, len(voiceList))}
+	for _, v := range voiceList {
+		vs := VoiceCacheStat{Voice: v.ID, Label: v.Label}
+		root := filepath.Join(s.dir, v.ID)
+		err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".mp3") {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			vs.Files++
+			vs.Bytes += info.Size()
+			return nil
+		})
+		if err != nil && !os.IsNotExist(err) {
+			return CacheStats{}, err
+		}
+		stats.Files += vs.Files
+		stats.Bytes += vs.Bytes
+		stats.Voices = append(stats.Voices, vs)
+	}
+	return stats, nil
+}
+
+func (s *Synthesizer) ClearCache(voiceID string) error {
+	if voiceID != "" {
+		if _, ok := voiceByID[voiceID]; !ok {
+			return errInvalidInput
+		}
+		return os.RemoveAll(filepath.Join(s.dir, voiceID))
+	}
+	for _, v := range voiceList {
+		if err := os.RemoveAll(filepath.Join(s.dir, v.ID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

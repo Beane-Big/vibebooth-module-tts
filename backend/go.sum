@@ -1,0 +1,4 @@
+github.com/Beane-Big/vibebooth/packages/sdk-go v0.2.0 h1:VNqKLEeqtGxjrtWQDjAz5Ieo6ISsfHqzC5vBV0dqdag=
+github.com/Beane-Big/vibebooth/packages/sdk-go v0.2.0/go.mod h1:hxfFFClZIoM0XTpIOcUYvIC+k7PXj6vSqkz4dwwUucg=
+github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
+github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=

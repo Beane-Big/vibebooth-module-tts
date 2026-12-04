@@ -1,0 +1,117 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Beane-Big/vibebooth/packages/sdk-go/auth"
+)
+
+func TestSynthesizeCacheAndDedup(t *testing.T) {
+	var calls atomic.Int32
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		calls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Write([]byte("fake-mp3-data"))
+	}))
+	defer engine.Close()
+
+	synth := NewSynthesizer(engine.URL, t.TempDir())
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b, err := synth.Synthesize(context.Background(), "af_heart", "hello", false)
+			if err != nil {
+				t.Errorf("unexpected err: %v", err)
+			}
+			if string(b) != "fake-mp3-data" {
+				t.Errorf("unexpected data: %q", string(b))
+			}
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 engine call due to singleflight, got %d", calls.Load())
+	}
+
+	// Second call should hit disk cache
+	b, err := synth.Synthesize(context.Background(), "af_heart", "hello", false)
+	if err != nil || string(b) != "fake-mp3-data" {
+		t.Fatalf("cache hit failed: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected disk cache hit, got %d calls", calls.Load())
+	}
+
+	stats, err := synth.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Files != 1 || stats.Bytes != int64(len("fake-mp3-data")) {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+
+	if err := synth.ClearCache("af_heart"); err != nil {
+		t.Fatal(err)
+	}
+	stats, _ = synth.Stats()
+	if stats.Files != 0 {
+		t.Fatalf("expected 0 files after clear, got %d", stats.Files)
+	}
+}
+
+func TestExtAPIAndPermissions(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Write([]byte("zh-audio"))
+	}))
+	defer engine.Close()
+
+	synth := NewSynthesizer(engine.URL, t.TempDir())
+	mux := newServerMux(synth, auth.Standalone("tester"))
+
+	// External synthesize (no auth needed)
+	req := httptest.NewRequest(http.MethodPost, "/api/tts/ext/v1/synthesize", bytes.NewBufferString(`{"voice":"zf_001","text":"你好"}`))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "zh-audio" {
+		t.Fatalf("ext synthesize failed: %d %q", rec.Code, rec.Body.String())
+	}
+
+	// External voices
+	req = httptest.NewRequest(http.MethodGet, "/api/tts/ext/v1/voices", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ext voices failed: %d", rec.Code)
+	}
+	var vs []Voice
+	if err := json.Unmarshal(rec.Body.Bytes(), &vs); err != nil || len(vs) != 3 {
+		t.Fatalf("unexpected voices: %v %+v", err, vs)
+	}
+
+	// Invalid voice returns 400
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/ext/v1/synthesize", bytes.NewBufferString(`{"voice":"bad","text":"hi"}`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid voice, got %d", rec.Code)
+	}
+}

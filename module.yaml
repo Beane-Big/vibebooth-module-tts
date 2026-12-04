@@ -1,0 +1,14 @@
+# 模块清单：平台靠它认识这个模块，规则见 https://github.com/Beane-Big/vibebooth/blob/main/docs/module-spec.md
+platform: 1
+id: tts
+name: "语音服务"
+description: "中英文离线语音合成与共享音频缓存"
+icon: icon.svg
+version: 0.1.0
+services:
+  frontend: {port: 80}
+  backend: {port: 8000}
+menus:
+  - {id: home, name: "语音服务", path: /apps/tts/, default: [admin]}
+permissions:
+  - {id: manage, name: "缓存管理", default: [admin]}

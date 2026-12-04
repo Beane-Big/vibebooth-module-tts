@@ -1,0 +1,26 @@
+# 模块的容器。npm run pack 按 build 构建镜像，打包时去掉 build、把 ${VERSION} 换成 module.yaml 里的版本号。
+# 网络、网关路由标签和 JWKS_URL 由安装器补上，这里不写；允许的字段见模块规范。
+services:
+  tts-backend:
+    image: vb-tts-backend:${VERSION}
+    build: ./backend
+    environment:
+      DATA_DIR: /data
+      TTS_ENGINE_URL: http://tts-engine:8880
+    volumes:
+      - data:/data
+    depends_on:
+      - tts-engine
+
+  tts-engine:
+    image: vb-tts-engine:${VERSION}
+    build: ./engine
+
+  tts-frontend:
+    image: vb-tts-frontend:${VERSION}
+    build: {context: ., dockerfile: frontend/Dockerfile}
+    depends_on:
+      - tts-backend
+
+volumes:
+  data:

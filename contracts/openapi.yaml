@@ -1,0 +1,53 @@
+openapi: 3.1.0
+info:
+  title: Vibebooth TTS External API
+  version: 1.0.0
+  description: 仅限平台内部网络（http://tts-backend:8000）供其他模块后端调用的对外接口。
+paths:
+  /api/tts/ext/v1/voices:
+    get:
+      summary: 获取可用音色列表
+      responses:
+        "200":
+          description: 音色列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string }
+                    label: { type: string }
+                    lang: { type: string }
+                    zh: { type: boolean }
+  /api/tts/ext/v1/synthesize:
+    post:
+      summary: 合成 MP3 语音并缓存
+      parameters:
+        - name: X-TTS-Prefetch
+          in: header
+          required: false
+          schema: { type: string, enum: ["1"] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text, voice]
+              properties:
+                text: { type: string, maxLength: 500 }
+                voice: { type: string }
+      responses:
+        "200":
+          description: MP3 音频流
+          content:
+            audio/mpeg:
+              schema: { type: string, format: binary }
+        "400":
+          description: 参数无效
+        "502":
+          description: 单句合成失败
+        "503":
+          description: 语音引擎不可用

@@ -1,0 +1,14 @@
+{
+  "name": "vibebooth-module-tts",
+  "private": true,
+  "version": "0.0.0",
+  "description": "中英文离线语音合成与共享音频缓存",
+  "scripts": {
+    "pack": "node scripts/vb.mjs pack",
+    "pack:source": "node scripts/vb.mjs source",
+    "install:local": "node scripts/vb.mjs install",
+    "dev": "node scripts/vb.mjs dev",
+    "standalone": "node scripts/vb.mjs standalone",
+    "rename": "node scripts/vb.mjs rename"
+  }
+}

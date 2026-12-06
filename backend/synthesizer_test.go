@@ -87,12 +87,31 @@ func TestExtAPIAndPermissions(t *testing.T) {
 	synth := NewSynthesizer(engine.URL, t.TempDir())
 	mux := newServerMux(synth, auth.Standalone("tester"))
 
-	// External synthesize (no auth needed)
+	// External synthesize (no auth needed) returns ETag and supports 304
 	req := httptest.NewRequest(http.MethodPost, "/api/tts/ext/v1/synthesize", bytes.NewBufferString(`{"voice":"zf_001","text":"你好"}`))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "zh-audio" {
 		t.Fatalf("ext synthesize failed: %d %q", rec.Code, rec.Body.String())
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected ETag header")
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/ext/v1/synthesize", bytes.NewBufferString(`{"voice":"zf_001","text":"你好"}`))
+	req.Header.Set("If-None-Match", etag)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", rec.Code)
+	}
+
+	// External health reports engine status
+	req = httptest.NewRequest(http.MethodGet, "/api/tts/ext/v1/health", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"engine":"ok"`)) {
+		t.Fatalf("ext health failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// External voices
@@ -113,5 +132,25 @@ func TestExtAPIAndPermissions(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid voice, got %d", rec.Code)
+	}
+
+	// User-facing routes reject unprivileged user without home menu
+	noMenuGuard := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r) // no auth.User in context
+		})
+	}
+	restricted := newServerMux(synth, noMenuGuard)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/tts/voices", ""},
+		{http.MethodGet, "/api/tts/cache", ""},
+		{http.MethodPost, "/api/tts/synthesize", `{"voice":"af_heart","text":"hi"}`},
+	} {
+		req = httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		rec = httptest.NewRecorder()
+		restricted.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s without home menu: got %d, want 403", tc.method, tc.path, rec.Code)
+		}
 	}
 }

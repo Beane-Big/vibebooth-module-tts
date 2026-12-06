@@ -4,6 +4,19 @@ info:
   version: 1.0.0
   description: 仅限平台内部网络（http://tts-backend:8000）供其他模块后端调用的对外接口。
 paths:
+  /api/tts/ext/v1/health:
+    get:
+      summary: 检查语音后端与底层引擎健康状态
+      responses:
+        "200":
+          description: 健康状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  engine: { type: string, enum: ["ok", "down"] }
   /api/tts/ext/v1/voices:
     get:
       summary: 获取可用音色列表
@@ -29,6 +42,10 @@ paths:
           in: header
           required: false
           schema: { type: string, enum: ["1"] }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -41,10 +58,12 @@ paths:
                 voice: { type: string }
       responses:
         "200":
-          description: MP3 音频流
+          description: MP3 音频流（响应头含 ETag）
           content:
             audio/mpeg:
               schema: { type: string, format: binary }
+        "304":
+          description: 音频未变化（命中 If-None-Match）
         "400":
           description: 参数无效
         "502":

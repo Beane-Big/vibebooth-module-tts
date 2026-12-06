@@ -20,7 +20,7 @@ zh_dir = f"{out}/kokoro-zh"
 assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zh_assets")
 
 opener = urllib.request.build_opener()
-opener.addheaders = [("User-Agent", "vibebooth-vocab-build/1.0")]
+opener.addheaders = [("User-Agent", "vibebooth-tts-build/1.0")]
 urllib.request.install_opener(opener)
 
 REPO = "csukuangfj/kokoro-multi-lang-v1_1"

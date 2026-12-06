@@ -37,16 +37,27 @@ func main() {
 }
 
 func newServerMux(synth *Synthesizer, guard func(http.Handler) http.Handler) *http.ServeMux {
+	requireHome := func(fn http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			user := auth.UserFrom(r.Context())
+			if user == nil || (!user.HasMenu("home") && !user.Has("manage")) {
+				writeError(w, http.StatusForbidden, "没有语音服务访问权限")
+				return
+			}
+			fn(w, r)
+		}
+	}
+
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/tts/me", func(w http.ResponseWriter, r *http.Request) {
 		user := auth.UserFrom(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{"name": user.Name, "menus": user.Menus, "perms": user.Perms, "all": user.All})
 	})
-	api.HandleFunc("GET /api/tts/voices", func(w http.ResponseWriter, _ *http.Request) {
+	api.HandleFunc("GET /api/tts/voices", requireHome(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, synth.Voices())
-	})
-	api.HandleFunc("POST /api/tts/synthesize", handleSynthesize(synth, false))
-	api.HandleFunc("GET /api/tts/cache", func(w http.ResponseWriter, _ *http.Request) {
+	}))
+	api.HandleFunc("POST /api/tts/synthesize", requireHome(handleSynthesize(synth, false)))
+	api.HandleFunc("GET /api/tts/cache", requireHome(func(w http.ResponseWriter, _ *http.Request) {
 		stats, err := synth.Stats()
 		if err != nil {
 			slog.Error("读取缓存统计失败", "err", err)
@@ -54,7 +65,7 @@ func newServerMux(synth *Synthesizer, guard func(http.Handler) http.Handler) *ht
 			return
 		}
 		writeJSON(w, http.StatusOK, stats)
-	})
+	}))
 	api.HandleFunc("DELETE /api/tts/cache", func(w http.ResponseWriter, r *http.Request) {
 		user := auth.UserFrom(r.Context())
 		if user == nil || !user.Has("manage") {
@@ -74,16 +85,19 @@ func newServerMux(synth *Synthesizer, guard func(http.Handler) http.Handler) *ht
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	mux := http.NewServeMux()
-	// 健康检查由平台内部网络调用，免令牌。
-	mux.HandleFunc("GET /api/tts/health", func(w http.ResponseWriter, r *http.Request) {
+	healthHandler := func(w http.ResponseWriter, r *http.Request) {
 		engine := "ok"
 		if !synth.EngineHealthy(r.Context()) {
 			engine = "down"
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "engine": engine})
-	})
+	}
+
+	mux := http.NewServeMux()
+	// 健康检查由平台内部网络调用，免令牌。
+	mux.HandleFunc("GET /api/tts/health", healthHandler)
 	// 对外接口：仅平台内部网络可达，网关排除 /api/tts/ext/。
+	mux.HandleFunc("GET /api/tts/ext/v1/health", healthHandler)
 	mux.HandleFunc("GET /api/tts/ext/v1/voices", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, synth.Voices())
 	})
@@ -100,6 +114,12 @@ func handleSynthesize(synth *Synthesizer, allowPrefetch bool) http.HandlerFunc {
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in); err != nil {
 			writeError(w, http.StatusBadRequest, "请求格式不对")
+			return
+		}
+		etag := synth.ETag(in.Voice, in.Text)
+		if etag != "" && r.Header.Get("If-None-Match") == etag {
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		prefetch := allowPrefetch && r.Header.Get("X-TTS-Prefetch") == "1"
@@ -122,6 +142,9 @@ func handleSynthesize(synth *Synthesizer, allowPrefetch bool) http.HandlerFunc {
 			slog.Error("处理语音请求失败", "err", err)
 			writeError(w, http.StatusInternalServerError, "服务器出错了")
 			return
+		}
+		if etag != "" {
+			w.Header().Set("ETag", etag)
 		}
 		w.Header().Set("Content-Type", "audio/mpeg")
 		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")

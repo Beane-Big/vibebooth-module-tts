@@ -73,6 +73,7 @@ type Synthesizer struct {
 	dir    string
 	client *http.Client
 
+	cacheMu         sync.RWMutex
 	mu              sync.Mutex
 	busy            bool
 	activeWaiters   []chan struct{}
@@ -110,7 +111,7 @@ func (s *Synthesizer) EngineHealthy(ctx context.Context) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-func (s *Synthesizer) cachePath(voice Voice, text string) string {
+func (s *Synthesizer) cacheKey(voice Voice, text string) string {
 	cacheText := text
 	// 沿用 vocab 已验证的缓存键版本：中文（v4）与孤立英文单词（v7）隔离旧缓存。
 	if voice.Zh {
@@ -118,9 +119,23 @@ func (s *Synthesizer) cachePath(voice Voice, text string) string {
 	} else if !strings.ContainsAny(text, " \t\r\n") {
 		cacheText = "tts-v7\n" + text
 	}
-	sum := sha256.Sum256([]byte(cacheText))
-	name := hex.EncodeToString(sum[:])
-	return filepath.Join(s.dir, voice.ID, name[:2], name+".mp3")
+	sum := sha256.Sum256([]byte(voice.ID + "\n" + cacheText))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Synthesizer) cachePath(voice Voice, text string) (string, string) {
+	key := s.cacheKey(voice, text)
+	return filepath.Join(s.dir, voice.ID, key[:2], key+".mp3"), key
+}
+
+// ETag 返回规范化后对应的强 ETag（无效参数返回空串）。
+func (s *Synthesizer) ETag(voiceID, text string) string {
+	v, ok := voiceByID[voiceID]
+	text = strings.TrimSpace(text)
+	if !ok || text == "" || utf8.RuneCountInString(text) > maxTextRunes {
+		return ""
+	}
+	return `"` + s.cacheKey(v, text) + `"`
 }
 
 func (s *Synthesizer) acquire(ctx context.Context, prefetch bool) error {
@@ -188,14 +203,42 @@ func (s *Synthesizer) release() {
 	s.busy = false
 }
 
+func (s *Synthesizer) readCache(path string) ([]byte, bool) {
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
+	b, err := os.ReadFile(path)
+	return b, err == nil
+}
+
+func (s *Synthesizer) writeCache(path string, data []byte) error {
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, prefetch bool) ([]byte, error) {
 	v, ok := voiceByID[voiceID]
 	text = strings.TrimSpace(text)
 	if !ok || text == "" || utf8.RuneCountInString(text) > maxTextRunes {
 		return nil, errInvalidInput
 	}
-	path := s.cachePath(v, text)
-	if b, err := os.ReadFile(path); err == nil {
+	path, _ := s.cachePath(v, text)
+	if b, hit := s.readCache(path); hit {
 		return b, nil
 	}
 
@@ -226,7 +269,7 @@ func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, pref
 	}
 	defer s.release()
 
-	if b, err := os.ReadFile(path); err == nil {
+	if b, hit := s.readCache(path); hit {
 		call.data = b
 		return b, nil
 	}
@@ -252,26 +295,7 @@ func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, pref
 		return nil, call.err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		call.err = err
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "*.tmp")
-	if err != nil {
-		call.err = err
-		return nil, err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		call.err = err
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		call.err = err
-		return nil, err
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := s.writeCache(path, data); err != nil {
 		call.err = err
 		return nil, err
 	}
@@ -280,6 +304,8 @@ func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, pref
 }
 
 func (s *Synthesizer) Stats() (CacheStats, error) {
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
 	stats := CacheStats{Voices: make([]VoiceCacheStat, 0, len(voiceList))}
 	for _, v := range voiceList {
 		vs := VoiceCacheStat{Voice: v.ID, Label: v.Label}
@@ -317,6 +343,10 @@ func (s *Synthesizer) ClearCache(voiceID string) error {
 		if _, ok := voiceByID[voiceID]; !ok {
 			return errInvalidInput
 		}
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if voiceID != "" {
 		return os.RemoveAll(filepath.Join(s.dir, voiceID))
 	}
 	for _, v := range voiceList {

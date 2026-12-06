@@ -353,5 +353,5 @@ if __name__ == "__main__":
     synthesize("they", "af_heart")
     for v in ZH_VOICES:
         synthesize("准备好了。", v)
-    print("vocab-tts 已启动，端口 8880", flush=True)
+    print("tts-engine 已启动，端口 8880", flush=True)
     ThreadingHTTPServer(("", 8880), Handler).serve_forever()

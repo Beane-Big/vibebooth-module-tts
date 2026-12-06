@@ -18,6 +18,15 @@ export type CacheStats = {
   voices: VoiceCacheStat[];
 };
 
+export type HistoryItem = {
+  id: string;
+  voice: string;
+  label: string;
+  text: string;
+  bytes: number;
+  updatedAt: string;
+};
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -48,6 +57,17 @@ export const api = {
   voices: () => request<Voice[]>(`${base}/voices`),
   cache: () => request<CacheStats>(`${base}/cache`),
   clearCache: (voice?: string) => request<void>(voice ? `${base}/cache?voice=${encodeURIComponent(voice)}` : `${base}/cache`, { method: "DELETE" }),
+  history: (q?: string, voice?: string) => {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (voice) params.set("voice", voice);
+    const qs = params.toString();
+    return request<HistoryItem[]>(qs ? `${base}/history?${qs}` : `${base}/history`);
+  },
+  historyAudioUrl: (id: string, download?: boolean) =>
+    `${base}/history/${encodeURIComponent(id)}/audio${download ? "?download=1" : ""}`,
+  deleteHistory: (id: string) => request<void>(`${base}/history/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  clearHistory: () => request<void>(`${base}/history`, { method: "DELETE" }),
   async synthesize(voice: string, text: string): Promise<Blob> {
     const res = await fetch(`${base}/synthesize`, {
       method: "POST",

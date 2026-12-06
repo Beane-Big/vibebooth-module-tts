@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -84,8 +86,13 @@ func TestExtAPIAndPermissions(t *testing.T) {
 	}))
 	defer engine.Close()
 
-	synth := NewSynthesizer(engine.URL, t.TempDir())
-	mux := newServerMux(synth, auth.Standalone("tester"))
+	dir := t.TempDir()
+	synth := NewSynthesizer(engine.URL, filepath.Join(dir, "cache"))
+	history, err := NewHistoryStore(filepath.Join(dir, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := newServerMux(synth, history, auth.Standalone("tester"))
 
 	// External synthesize (no auth needed) returns ETag and supports 304
 	req := httptest.NewRequest(http.MethodPost, "/api/tts/ext/v1/synthesize", bytes.NewBufferString(`{"voice":"zf_001","text":"你好"}`))
@@ -134,17 +141,24 @@ func TestExtAPIAndPermissions(t *testing.T) {
 		t.Fatalf("expected 400 for invalid voice, got %d", rec.Code)
 	}
 
+	// External synthesize must NOT pollute UI trial history
+	if got := history.List("", ""); len(got) != 0 {
+		t.Fatalf("expected empty history after ext call, got %d", len(got))
+	}
+
 	// User-facing routes reject unprivileged user without home menu
 	noMenuGuard := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			next.ServeHTTP(w, r) // no auth.User in context
 		})
 	}
-	restricted := newServerMux(synth, noMenuGuard)
+	restricted := newServerMux(synth, history, noMenuGuard)
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/tts/voices", ""},
 		{http.MethodGet, "/api/tts/cache", ""},
 		{http.MethodPost, "/api/tts/synthesize", `{"voice":"af_heart","text":"hi"}`},
+		{http.MethodGet, "/api/tts/history", ""},
+		{http.MethodDelete, "/api/tts/history", ""},
 	} {
 		req = httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
 		rec = httptest.NewRecorder()
@@ -152,5 +166,87 @@ func TestExtAPIAndPermissions(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("%s %s without home menu: got %d, want 403", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+func TestHistoryLifecycle(t *testing.T) {
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Voice, Text string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Write([]byte("mp3:" + body.Voice + ":" + body.Text))
+	}))
+	defer engine.Close()
+
+	dir := t.TempDir()
+	synth := NewSynthesizer(engine.URL, filepath.Join(dir, "cache"))
+	historyPath := filepath.Join(dir, "history.json")
+	history, err := NewHistoryStore(historyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := newServerMux(synth, history, auth.Standalone("tester"))
+
+	for _, payload := range []string{
+		`{"voice":"af_heart","text":"Good morning."}`,
+		`{"voice":"zf_001","text":"早上好。"}`,
+		`{"voice":"af_heart","text":"Good morning."}`,
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/tts/synthesize", strings.NewReader(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ui synthesize failed: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tts/history", nil))
+	var items []HistoryItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].Text != "Good morning." || items[1].Text != "早上好。" {
+		t.Fatalf("unexpected deduped history order: %+v", items)
+	}
+
+	// Search filter
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tts/history?q=早上", nil))
+	var filtered []HistoryItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &filtered); err != nil || len(filtered) != 1 || filtered[0].Text != "早上好。" {
+		t.Fatalf("unexpected filtered history: %v %+v", err, filtered)
+	}
+
+	// Replay & download by ID with ETag
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tts/history/"+items[0].ID+"/audio?download=1", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "mp3:af_heart:Good morning." {
+		t.Fatalf("history audio failed: %d %q", rec.Code, rec.Body.String())
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "Good morning..mp3") {
+		t.Fatalf("unexpected content-disposition: %q", cd)
+	}
+	if rec.Header().Get("ETag") == "" {
+		t.Fatal("expected ETag on history audio")
+	}
+
+	// Persists across restart
+	reloaded, err := NewHistoryStore(historyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.List("", ""); len(got) != 2 {
+		t.Fatalf("expected 2 persisted items, got %d", len(got))
+	}
+
+	// Delete single & clear all
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/tts/history/"+items[0].ID, nil))
+	if rec.Code != http.StatusNoContent || len(history.List("", "")) != 1 {
+		t.Fatalf("delete history failed: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/tts/history", nil))
+	if rec.Code != http.StatusNoContent || len(history.List("", "")) != 0 {
+		t.Fatalf("clear history failed: %d", rec.Code)
 	}
 }

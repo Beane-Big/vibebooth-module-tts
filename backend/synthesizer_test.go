@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -249,4 +252,118 @@ func TestHistoryLifecycle(t *testing.T) {
 	if rec.Code != http.StatusNoContent || len(history.List("", "")) != 0 {
 		t.Fatalf("clear history failed: %d", rec.Code)
 	}
+}
+
+func TestLegacyVocabCacheHit(t *testing.T) {
+	var calls atomic.Int32
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Write([]byte("fresh"))
+	}))
+	defer engine.Close()
+
+	dir := t.TempDir()
+	synth := NewSynthesizer(engine.URL, dir)
+
+	cases := []struct {
+		voice, text, cacheText, payload string
+	}{
+		{"af_heart", "hello", "tts-v7\nhello", "legacy-word"},
+		{"af_heart", "The morning air felt fresh and cool.", "The morning air felt fresh and cool.", "legacy-sent"},
+		{"zf_001", "清晨的空气清新而凉爽。", "tts-v4\n清晨的空气清新而凉爽。", "legacy-zh"},
+	}
+	for _, tc := range cases {
+		sum := sha256.Sum256([]byte(tc.cacheText))
+		name := hex.EncodeToString(sum[:])
+		p := filepath.Join(dir, tc.voice, name[:2], name+".mp3")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(tc.payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := synth.Synthesize(context.Background(), tc.voice, tc.text, false)
+		if err != nil {
+			t.Fatalf("%s %q failed: %v", tc.voice, tc.text, err)
+		}
+		if string(got) != tc.payload {
+			t.Fatalf("%s %q: want %q, got %q", tc.voice, tc.text, tc.payload, string(got))
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 engine calls for legacy cache hits, got %d", calls.Load())
+	}
+}
+
+func TestCanceledPrefetchDoesNotPoisonActiveWaiter(t *testing.T) {
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Voice, Text string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Text == "occupy" {
+			close(blockerStarted)
+			<-releaseBlocker
+		}
+		w.Write([]byte("mp3:" + body.Text))
+	}))
+	defer engine.Close()
+
+	synth := NewSynthesizer(engine.URL, t.TempDir())
+
+	// 1. 先占住引擎唯一名额。
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := synth.Synthesize(context.Background(), "af_heart", "occupy", false); err != nil {
+			t.Errorf("occupy failed: %v", err)
+		}
+	}()
+	<-blockerStarted
+
+	// 2. 预取请求入队并登记 inflight["target"]。
+	prefetchCtx, cancelPrefetch := context.WithCancel(context.Background())
+	prefetchDone := make(chan error, 1)
+	go func() {
+		_, err := synth.Synthesize(prefetchCtx, "af_heart", "target", true)
+		prefetchDone <- err
+	}()
+	// 等预取挂进 prefetchWaiters。
+	for {
+		synth.mu.Lock()
+		n := len(synth.prefetchWaiters)
+		synth.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 3. 正式播放请求随后到达，挂在同一个 inflight["target"] 上等待。
+	activeDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		data, err := synth.Synthesize(context.Background(), "af_heart", "target", false)
+		activeDone <- struct {
+			data []byte
+			err  error
+		}{data, err}
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// 4. 取消预取请求并释放占位请求：正式播放必须自动接管合成成功，不能继承 context.Canceled。
+	cancelPrefetch()
+	if err := <-prefetchDone; err != context.Canceled {
+		t.Fatalf("expected canceled prefetch error, got %v", err)
+	}
+	close(releaseBlocker)
+
+	res := <-activeDone
+	if res.err != nil || string(res.data) != "mp3:target" {
+		t.Fatalf("active request poisoned by canceled prefetch: data=%q err=%v", string(res.data), res.err)
+	}
+	wg.Wait()
 }

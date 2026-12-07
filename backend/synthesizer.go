@@ -111,21 +111,33 @@ func (s *Synthesizer) EngineHealthy(ctx context.Context) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-func (s *Synthesizer) cacheKey(voice Voice, text string) string {
-	cacheText := text
+func cacheInput(voice Voice, text string) string {
 	// 沿用 vocab 已验证的缓存键版本：中文（v4）与孤立英文单词（v7）隔离旧缓存。
 	if voice.Zh {
-		cacheText = "tts-v4\n" + text
-	} else if !strings.ContainsAny(text, " \t\r\n") {
-		cacheText = "tts-v7\n" + text
+		return "tts-v4\n" + text
 	}
-	sum := sha256.Sum256([]byte(voice.ID + "\n" + cacheText))
+	if !strings.ContainsAny(text, " \t\r\n") {
+		return "tts-v7\n" + text
+	}
+	return text
+}
+
+func (s *Synthesizer) cacheKey(voice Voice, text string) string {
+	sum := sha256.Sum256([]byte(voice.ID + "\n" + cacheInput(voice, text)))
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Synthesizer) cachePath(voice Voice, text string) (string, string) {
+func (s *Synthesizer) legacyCacheKey(voice Voice, text string) string {
+	// 兼容旧版 vocab 卷（mod-vocab_data/tts/）里未带 voice 前缀的哈希文件名，迁移后可直接命中。
+	sum := sha256.Sum256([]byte(cacheInput(voice, text)))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Synthesizer) cachePaths(voice Voice, text string) (primary, legacy string) {
 	key := s.cacheKey(voice, text)
-	return filepath.Join(s.dir, voice.ID, key[:2], key+".mp3"), key
+	legacyKey := s.legacyCacheKey(voice, text)
+	return filepath.Join(s.dir, voice.ID, key[:2], key+".mp3"),
+		filepath.Join(s.dir, voice.ID, legacyKey[:2], legacyKey+".mp3")
 }
 
 // ETag 返回规范化后对应的强 ETag（无效参数返回空串）。
@@ -203,11 +215,18 @@ func (s *Synthesizer) release() {
 	s.busy = false
 }
 
-func (s *Synthesizer) readCache(path string) ([]byte, bool) {
+func (s *Synthesizer) readCache(primary, legacy string) ([]byte, bool) {
 	s.cacheMu.RLock()
 	defer s.cacheMu.RUnlock()
-	b, err := os.ReadFile(path)
-	return b, err == nil
+	if b, err := os.ReadFile(primary); err == nil {
+		return b, true
+	}
+	if legacy != "" && legacy != primary {
+		if b, err := os.ReadFile(legacy); err == nil {
+			return b, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Synthesizer) writeCache(path string, data []byte) error {
@@ -237,40 +256,54 @@ func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, pref
 	if !ok || text == "" || utf8.RuneCountInString(text) > maxTextRunes {
 		return nil, errInvalidInput
 	}
-	path, _ := s.cachePath(v, text)
-	if b, hit := s.readCache(path); hit {
+	path, legacyPath := s.cachePaths(v, text)
+	if b, hit := s.readCache(path, legacyPath); hit {
 		return b, nil
 	}
 
-	s.mu.Lock()
-	if call, exists := s.inflight[path]; exists {
-		s.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.data, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	for {
+		s.mu.Lock()
+		if call, exists := s.inflight[path]; exists {
+			s.mu.Unlock()
+			select {
+			case <-call.done:
+				// 领跑请求如果是中途被取消的预取，不能把仍在等待的正式播放一起打成取消/502；
+				// 只要当前请求自己没取消，就重新查缓存或接管合成。
+				if errors.Is(call.err, context.Canceled) && ctx.Err() == nil {
+					if b, hit := s.readCache(path, legacyPath); hit {
+						return b, nil
+					}
+					continue
+				}
+				return call.data, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-	}
-	call := &ttsCall{done: make(chan struct{})}
-	s.inflight[path] = call
-	s.mu.Unlock()
+		call := &ttsCall{done: make(chan struct{})}
+		s.inflight[path] = call
+		s.mu.Unlock()
 
+		return s.synthesizeInflight(ctx, v, text, path, legacyPath, prefetch, call)
+	}
+}
+
+func (s *Synthesizer) synthesizeInflight(ctx context.Context, v Voice, text, path, legacyPath string, prefetch bool, call *ttsCall) (data []byte, err error) {
 	defer func() {
+		call.data = data
+		call.err = err
 		s.mu.Lock()
 		delete(s.inflight, path)
 		s.mu.Unlock()
 		close(call.done)
 	}()
 
-	if err := s.acquire(ctx, prefetch); err != nil {
-		call.err = err
+	if err = s.acquire(ctx, prefetch); err != nil {
 		return nil, err
 	}
 	defer s.release()
 
-	if b, hit := s.readCache(path); hit {
-		call.data = b
+	if b, hit := s.readCache(path, legacyPath); hit {
 		return b, nil
 	}
 
@@ -279,27 +312,22 @@ func (s *Synthesizer) Synthesize(ctx context.Context, voiceID, text string, pref
 	body, _ := json.Marshal(map[string]string{"text": text, "voice": v.ID})
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, s.url+"/speak", bytes.NewReader(body))
 	if err != nil {
-		call.err = err
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		call.err = fmt.Errorf("%w: %v", errEngineDown, err)
-		return nil, call.err
+		return nil, fmt.Errorf("%w: %v", errEngineDown, err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	data, err = io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 	if err != nil || resp.StatusCode != http.StatusOK || len(data) == 0 {
-		call.err = fmt.Errorf("%w: %s %v", errSynthFailed, resp.Status, err)
-		return nil, call.err
+		return nil, fmt.Errorf("%w: %s %v", errSynthFailed, resp.Status, err)
 	}
 
-	if err := s.writeCache(path, data); err != nil {
-		call.err = err
+	if err = s.writeCache(path, data); err != nil {
 		return nil, err
 	}
-	call.data = data
 	return data, nil
 }
 

@@ -15,6 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
+import onnxruntime as ort
 import sherpa_onnx
 import soundfile as sf
 from kokoro_onnx import Kokoro
@@ -25,8 +26,17 @@ from voices import VOICES, ZH_VOICES
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 ZH_DIR = f"{MODEL_DIR}/kokoro-zh"
 MAX_TEXT = 500
+TTS_THREADS = min(4, os.cpu_count() or 2)
 
-kokoro = Kokoro(f"{MODEL_DIR}/model.onnx", f"{MODEL_DIR}/voices.npz")
+# 限制英文 ONNX 推理线程数，避免多核桌面机 / WSL2 上短句合成时默认拉满全部逻辑核导致线程争抢与额外内存占用。
+_ort_opts = ort.SessionOptions()
+_ort_opts.intra_op_num_threads = TTS_THREADS
+_ort_opts.inter_op_num_threads = 1
+_ort_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+kokoro = Kokoro.from_session(
+    ort.InferenceSession(f"{MODEL_DIR}/model.onnx", sess_options=_ort_opts, providers=["CPUExecutionProvider"]),
+    f"{MODEL_DIR}/voices.npz",
+)
 g2p = {b: en.G2P(british=b, fallback=espeak.EspeakFallback(british=b), unk="") for b in (False, True)}
 
 zh_tts_config = sherpa_onnx.OfflineTtsConfig(
@@ -38,7 +48,7 @@ zh_tts_config = sherpa_onnx.OfflineTtsConfig(
             lexicon=f"{ZH_DIR}/lexicon-us-en.txt,{ZH_DIR}/lexicon-zh.txt,{ZH_DIR}/lexicon-custom.txt",
         ),
         provider="cpu",
-        num_threads=min(4, os.cpu_count() or 2),
+        num_threads=TTS_THREADS,
         debug=False,
     ),
     rule_fsts=f"{ZH_DIR}/phone-zh.fst,{ZH_DIR}/date-zh.fst,{ZH_DIR}/number-zh.fst",
@@ -345,11 +355,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, b"synthesis failed")
 
     def reply(self, code: int, data: bytes, ctype: str = "text/plain; charset=utf-8"):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 if __name__ == "__main__":
